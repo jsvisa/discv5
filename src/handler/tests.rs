@@ -179,6 +179,131 @@ async fn simple_session_message() {
 }
 
 #[tokio::test]
+// Tests that when a second undecryptable message arrives while a WHOAREYOU challenge is
+// already active, the node sends a new WHOAREYOU referencing the new message (per the
+// discv5 spec), allowing the handshake to eventually complete for all pending requests.
+async fn whoareyou_on_duplicate_message() {
+    init();
+
+    let sender_port = 5010;
+    let receiver_port = 5011;
+    let ip: Ipv4Addr = "127.0.0.1".parse().unwrap();
+
+    let key1 = CombinedKey::generate_secp256k1();
+    let key2 = CombinedKey::generate_secp256k1();
+
+    let sender_enr = Enr::builder()
+        .ip4(ip)
+        .udp4(sender_port)
+        .build(&key1)
+        .unwrap();
+    let receiver_enr = Enr::builder()
+        .ip4(ip)
+        .udp4(receiver_port)
+        .build(&key2)
+        .unwrap();
+
+    let sender_listen_config = ListenConfig::Ipv4 {
+        ip: sender_enr.ip4().unwrap(),
+        port: sender_enr.udp4().unwrap(),
+    };
+    let sender_config = ConfigBuilder::new(sender_listen_config)
+        .enable_packet_filter()
+        .build();
+    let (_exit_send, sender_send, mut sender_recv) =
+        Handler::spawn(arc_rw!(sender_enr.clone()), arc_rw!(key1), sender_config)
+            .await
+            .unwrap();
+
+    let receiver_listen_config = ListenConfig::Ipv4 {
+        ip: receiver_enr.ip4().unwrap(),
+        port: receiver_enr.udp4().unwrap(),
+    };
+    let receiver_config = ConfigBuilder::new(receiver_listen_config)
+        .enable_packet_filter()
+        .build();
+    let (_exit_recv, recv_send, mut receiver_recv) = Handler::spawn(
+        arc_rw!(receiver_enr.clone()),
+        arc_rw!(key2),
+        receiver_config,
+    )
+    .await
+    .unwrap();
+
+    // Send two requests from sender to receiver rapidly, before any session is established.
+    // This triggers the case where a second message arrives while a WHOAREYOU challenge is
+    // already active. The handler should issue a new WHOAREYOU for the second message.
+    let msg1 = Box::new(Request {
+        id: RequestId(vec![1]),
+        body: RequestBody::Ping { enr_seq: 1 },
+    });
+    let msg2 = Box::new(Request {
+        id: RequestId(vec![2]),
+        body: RequestBody::Ping { enr_seq: 1 },
+    });
+
+    let _ = sender_send.send(HandlerIn::Request(
+        receiver_enr.clone().into(),
+        msg1.clone(),
+    ));
+    let _ = sender_send.send(HandlerIn::Request(
+        receiver_enr.into(),
+        msg2.clone(),
+    ));
+
+    // Receiver side: handle WhoAreYou events and respond to requests with PONGs.
+    let receiver = async move {
+        let mut request_ids_received = HashSet::new();
+        loop {
+            if let Some(message) = receiver_recv.recv().await {
+                match message {
+                    HandlerOut::WhoAreYou(wru_ref) => {
+                        let _ = recv_send
+                            .send(HandlerIn::WhoAreYou(wru_ref, Some(sender_enr.clone())));
+                    }
+                    HandlerOut::Request(addr, request) => {
+                        let pong = Response {
+                            id: request.id.clone(),
+                            body: ResponseBody::Pong {
+                                enr_seq: 1,
+                                ip: ip.into(),
+                                port: NonZeroU16::new(sender_port).unwrap(),
+                            },
+                        };
+                        let _ = recv_send.send(HandlerIn::Response(addr, Box::new(pong)));
+                        request_ids_received.insert(request.id.clone());
+                        if request_ids_received.len() == 2 {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    // Sender side: wait for both PONG responses.
+    let sender = async move {
+        let mut response_count = 0usize;
+        loop {
+            if let Some(HandlerOut::Response(_, _)) = sender_recv.recv().await {
+                response_count += 1;
+                if response_count == 2 {
+                    return;
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = futures::future::join(receiver, sender) => {}
+        _ = sleep(Duration::from_secs(5)) => {
+            panic!("Test timed out: both messages should be processed when new WHOAREYOU is sent");
+        }
+    }
+}
+
+#[tokio::test]
 // Tests sending multiple messages on an encrypted session
 async fn multiple_messages() {
     init();

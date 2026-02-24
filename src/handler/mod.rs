@@ -558,11 +558,6 @@ impl Handler {
         let node_address = wru_ref.0;
         let message_nonce = wru_ref.1;
 
-        if self.active_challenges.get(&node_address).is_some() {
-            warn!(%node_address, "WHOAREYOU already sent.");
-            return;
-        }
-
         // NOTE: We do not check if we have an active session here. This was checked before
         // requesting the ENR from the service. It could be the case we have established a session
         // in the meantime, we allow this challenge to establish a second session in the event this
